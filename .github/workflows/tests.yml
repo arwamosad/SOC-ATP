@@ -1,0 +1,110 @@
+name: SOC-ATP checks
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: PYTHONPATH=src python -m pytest -q tests
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud/web
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+  windows:
+    runs-on: windows-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      PYTHONPATH: src
+      SOC_ATP_NO_PAUSE: "1"
+      SOC_ATP_NO_BROWSER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/web/package-lock.json
+      - run: python -m pip install -r requirements-dev.txt -r cloud/api/requirements.txt
+      - run: python -m pytest -q tests
+      - working-directory: cloud/web
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run lint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+      - name: Verify launchers from a relocated path
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "SOC-ATP Vérification"
+          New-Item -ItemType Directory -Path $stage
+          Copy-Item Setup_SOC-ATP.bat,Start_SOC-ATP.bat,Stop_SOC-ATP.bat,Status_SOC-ATP.bat,Start_SOC-ATP_Streamlit.bat,Copy_Admin_Token.bat,scripts,src -Recurse -Destination $stage
+          Set-Location $stage
+          $env:PYTHONPATH = Join-Path $stage src
+          cmd /d /c Stop_SOC-ATP.bat
+          if ($LASTEXITCODE -ne 0) { throw 'Stop must be safe when not running.' }
+          $output = cmd /d /c Status_SOC-ATP.bat
+          if ($LASTEXITCODE -ne 1 -or $output -notmatch 'stopped') { throw 'Status must report a stopped application.' }
+          $output = cmd /d /c 'Start_SOC-ATP.bat 2>&1'
+          if ($LASTEXITCODE -ne 1 -or $output -notmatch 'champion.joblib') { throw 'Start must explain the missing release artifact.' }
+          $output = cmd /d /c 'Copy_Admin_Token.bat 2>&1'
+          if ($LASTEXITCODE -ne 1 -or $output -notmatch 'Start SOC-ATP') { throw 'Clipboard launcher must fail safely before startup.' }
+          exit 0
+
+      - name: Verify the packaged model and local Windows services
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "SOC-ATP Démo"
+          New-Item -ItemType Directory -Path $stage
+          gh release download "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --pattern SOC-ATP_Final_Submission.zip --dir $stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive (Join-Path $stage SOC-ATP_Final_Submission.zip) -DestinationPath $stage
+          Set-Location (Join-Path $stage SOC-ATP/Application)
+          try {
+            cmd /d /c Start_SOC-ATP.bat
+            if ($LASTEXITCODE) { throw 'Packaged startup failed.' }
+            cmd /d /c Start_SOC-ATP.bat
+            if ($LASTEXITCODE) { throw 'Duplicate startup check failed.' }
+            $ready = Invoke-RestMethod http://127.0.0.1:3000/api/ready
+            if ($ready.model -ne 'Random Forest') { throw 'Expected the packaged champion.' }
+            $file = (Resolve-Path ../Demo_Data/GUIDE_100.csv).Path
+            $rows = Invoke-RestMethod -Uri http://127.0.0.1:3000/api/infer/csv -Method Post -ContentType text/csv -InFile $file
+            if ($rows.Count -ne 100) { throw 'Expected 100 inference results.' }
+            Write-Output 'Packaged Random Forest model scored all 100 records through Windows launchers.'
+          } finally {
+            cmd /d /c Stop_SOC-ATP.bat
+            if ($LASTEXITCODE) { throw 'Packaged shutdown failed.' }
+          }
